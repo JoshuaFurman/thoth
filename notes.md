@@ -4,6 +4,57 @@
 
 This document outlines the architecture for building an EPUB reader application using the Thoth EPUB library and Bubbletea TUI framework. The design follows modern Go practices with clean architecture, proper separation of concerns, and maintainable design.
 
+## Understanding Go Interfaces
+
+Interfaces in Go are a powerful way to define contracts between different parts of your code. Think of them as "specifications" that types can implement.
+
+### The Basic Concept
+
+Instead of depending on concrete types, your code depends on **behaviors** defined by interfaces. This is called **dependency inversion**.
+
+**Example:**
+```go
+// Instead of this (tight coupling):
+type EPUBService struct {
+    thoth *thoth.Reader
+}
+
+// Do this (loose coupling):
+type EPUBService interface {
+    OpenBook(path string) (*Book, error)
+    GetChapter(book *Book, index int) (*Chapter, error)
+}
+
+type ThothService struct {
+    // implementation details
+}
+
+func (t *ThothService) OpenBook(path string) (*Book, error) {
+    // actual implementation using thoth library
+}
+```
+
+### Why This Matters for Your EPUB Reader
+
+1. **Testability**: You can create mock implementations for testing
+2. **Flexibility**: Easy to swap implementations (e.g., different EPUB libraries)
+3. **Maintainability**: Changes to one part don't break others
+4. **Composition**: Build complex behaviors from simple interfaces
+
+### Real-World Example in Your Architecture
+
+```go
+type ContentRenderer interface {
+    RenderHTML(content []byte, width int) (RenderedContent, error)
+    RenderText(content []byte, width int) (RenderedContent, error)
+}
+
+// Multiple implementations possible:
+type HTMLRenderer struct{}      // Full HTML parsing
+type PlainTextRenderer struct{} // Simple text rendering
+type MockRenderer struct{}      // For testing
+```
+
 ## High-Level Architecture
 
 ```
@@ -17,6 +68,7 @@ This document outlines the architecture for building an EPUB reader application 
 │  │ • UI Models │  │ • Book      │  │ • EPUB Parser       │  │
 │  │ • Commands  │  │ • Chapter   │  │ • Content Renderer  │  │
 │  │ • Messages  │  │ • Bookmark  │  │ • File Manager      │  │
+│  │ • Highlight │  │             │  │ • Highlight Service │  │
 │  └─────────────┘  └─────────────┘  └─────────────────────┘  │
 ├─────────────────────────────────────────────────────────────┤
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
@@ -24,8 +76,81 @@ This document outlines the architecture for building an EPUB reader application 
 │  │             │  │             │  │                     │  │
 │  │ • Settings  │  │ • Progress  │  │ • Thoth Library     │  │
 │  │ • Themes    │  │ • Bookmarks │  │ • HTML Parser       │  │
-│  └─────────────┘  └─────────────┘  └─────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
+│  │ • Highlight │  │ • Highlight │  │                     │  │
+│  └─────────────┘  │   Progress  │  └─────────────────────┘  │
+└───────────────────┴─────────────┴───────────────────────────┘
+```
+
+## Text Highlighting Feature for Subvocalization Prevention
+
+### Feature Overview
+
+Subvocalization is when readers silently pronounce words as they read. The highlighting feature helps by guiding the reader's pace through visual cues that highlight text chunks sequentially.
+
+### Feature Requirements
+
+**Core Functionality:**
+- Highlight text chunks (words/phrases) sequentially
+- Configurable highlighting speed/pacing
+- Pause/resume highlighting
+- Different highlighting modes (word-by-word, phrase-by-phrase)
+
+**User Experience:**
+- Non-intrusive visual feedback
+- Customizable highlight colors/styles
+- Speed adjustment controls
+- Progress tracking within chapters
+
+### Architectural Integration
+
+#### Extended Domain Models
+
+```go
+type HighlightConfig struct {
+    Mode        HighlightMode // Word, Phrase, Sentence
+    Speed       time.Duration // Time per highlight
+    Style       HighlightStyle // Color, underline, etc.
+    AutoAdvance bool
+}
+
+type HighlightState struct {
+    CurrentChunk  TextChunk
+    IsActive      bool
+    Progress      float64 // 0.0 to 1.0
+    Speed         time.Duration
+}
+
+type TextChunk struct {
+    StartOffset int
+    EndOffset   int
+    Text        string
+    Type        ChunkType // Word, Phrase, Sentence
+}
+```
+
+#### New Service Interface
+
+```go
+type HighlightService interface {
+    StartHighlighting(chapter *Chapter, config HighlightConfig) error
+    StopHighlighting() error
+    PauseHighlighting() error
+    ResumeHighlighting() error
+    AdjustSpeed(newSpeed time.Duration) error
+    GetCurrentChunk() (*TextChunk, error)
+}
+```
+
+#### Enhanced Content Renderer
+
+```go
+type ContentRenderer interface {
+    RenderHTML(content []byte, width int) (RenderedContent, error)
+    RenderText(content []byte, width int) (RenderedContent, error)
+    // New methods for highlighting
+    RenderWithHighlight(content []byte, highlight *TextChunk, width int) (RenderedContent, error)
+    ChunkText(content []byte, mode ChunkMode) ([]TextChunk, error)
+}
 ```
 
 ## Core Components
@@ -108,6 +233,11 @@ type Model struct {
     epubSvc     EPUBService
     renderer    ContentRenderer
     storage     StorageService
+    highlightSvc HighlightService // New
+
+    // Highlighting state
+    highlightState  HighlightState
+    highlightConfig HighlightConfig
 }
 ```
 
@@ -151,6 +281,13 @@ type Msg interface {
     ToggleTOC()
     Search(query string)
     AddBookmark()
+
+    // Highlighting (New)
+    StartHighlighting(config HighlightConfig)
+    StopHighlighting()
+    HighlightTick() // For timed progression
+    AdjustHighlightSpeed(speed time.Duration)
+    HighlightChunk(chunk TextChunk)
 
     // System
     WindowResize(width, height int)
@@ -201,6 +338,7 @@ type Config struct {
     LineSpacing   int
     WordWrap      bool
     ShowProgress  bool
+    Highlight     HighlightConfig // New
 }
 
 type Theme struct {
@@ -215,6 +353,7 @@ type Theme struct {
 - **JSON files** for user preferences and bookmarks
 - **SQLite** for reading progress and book metadata
 - **In-memory cache** for frequently accessed content
+- **Highlight progress** stored with reading progress
 
 ## Error Handling & Resilience
 
@@ -233,6 +372,7 @@ const (
     ErrChapterNotFound
     ErrRenderingFailed
     ErrStorageFailed
+    ErrHighlightingFailed // New
 )
 ```
 
@@ -260,15 +400,18 @@ const (
 - Domain logic (position calculations, bookmark management)
 - Content rendering (HTML parsing, text wrapping)
 - Storage operations (progress saving/loading)
+- Highlighting logic (text chunking, timing)
 
 ### Integration Tests
 - Full EPUB loading and navigation
 - UI interactions (keyboard navigation, view switching)
 - Configuration persistence
+- Highlighting workflow
 
 ### End-to-End Tests
 - Complete reading workflows
 - Error scenarios (corrupted files, missing chapters)
+- Highlighting user journeys
 
 ## Modern Go Practices Applied
 
@@ -298,7 +441,13 @@ const (
 - [ ] Implement search functionality
 - [ ] Add bookmarking system
 
-### Phase 4: Polish & Performance
+### Phase 4: Text Highlighting Feature
+- [ ] Implement text chunking logic
+- [ ] Add highlighting service and state management
+- [ ] Integrate highlighting controls into UI
+- [ ] Add highlighting configuration and persistence
+
+### Phase 5: Polish & Performance
 - [ ] Optimize rendering performance
 - [ ] Add comprehensive error handling
 - [ ] Implement progress persistence
